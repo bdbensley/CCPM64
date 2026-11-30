@@ -1,0 +1,20 @@
+[package]
+name = "runner"
+version = "0.1.0"
+edition = "2021"
+description = "Builds the UEFI boot image for the CCPM64 kernel and launches QEMU"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "runner"
+path = "src/main.rs"
+
+[dependencies]
+bootloader = "0.11"
+
+# The kernel, built for the bare-metal target (cargo bindeps).
+# Its path is exposed as CARGO_BIN_FILE_KERNEL.
+[dependencies.kernel]
+path = "../kernel"
+artifact = "bin"
+target = "x86_64-unknown-none"

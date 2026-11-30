@@ -1,0 +1,15 @@
+[package]
+name = "usb"
+version = "0.1.0"
+edition = "2021"
+description = "UHCI USB 1.1 host controller driver + USB mass storage (BOT/SCSI) for CCPM64 (no_std + alloc, host-testable)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "usb"
+path = "src/lib.rs"
+
+[dependencies]
+fatfs = { path = "../fatfs" }
+spin = "0.9"
+x86_64 = { version = "0.15", features = ["instructions"] }

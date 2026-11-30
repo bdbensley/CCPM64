@@ -1,0 +1,13 @@
+[package]
+name = "filedemo"
+version = "0.1.0"
+edition = "2021"
+description = "CCPM64 demo: creates a subdirectory, writes and reads back a file"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "filedemo"
+path = "src/main.rs"
+
+[dependencies]
+ccpm64-sys = { path = "../ccpm64-sys" }

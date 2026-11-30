@@ -1,0 +1,13 @@
+[package]
+name = "mkfat"
+version = "0.1.0"
+edition = "2021"
+description = "Build a 16 MiB FAT16 disk image for CCPM64, seeded with files"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "mkfat"
+path = "src/main.rs"
+
+[dependencies]
+fatfs = { path = "../../crates/fatfs" }

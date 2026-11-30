@@ -1,0 +1,10 @@
+[package]
+name = "ccpm64-sys"
+version = "0.1.0"
+edition = "2021"
+description = "User library for native 64-bit CCPM64 programs (no_std)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "ccpm64_sys"
+path = "src/lib.rs"

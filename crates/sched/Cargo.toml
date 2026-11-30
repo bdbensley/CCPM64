@@ -1,0 +1,14 @@
+[package]
+name = "sched"
+version = "0.1.0"
+edition = "2021"
+description = "Preemptive round-robin scheduler for CCPM64: IDT, PIT timer IRQ, task switching"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "sched"
+path = "src/lib.rs"
+
+[dependencies]
+x86_64 = { version = "0.15", features = ["instructions"] }
+spin = "0.9"

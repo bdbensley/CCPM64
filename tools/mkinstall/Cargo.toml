@@ -1,0 +1,13 @@
+[package]
+name = "mkinstall"
+version = "0.1.0"
+edition = "2021"
+description = "Build a CCPM64 install image (GPT) from the UEFI boot image and the FAT16 disk image"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "mkinstall"
+path = "src/main.rs"
+
+[dependencies]
+fatfs = { path = "../../crates/fatfs" }

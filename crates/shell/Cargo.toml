@@ -1,0 +1,10 @@
+[package]
+name = "shell"
+version = "0.1.0"
+edition = "2021"
+description = "DOS-like command shell for CCPM64 (DIR/CD/MD/RD/TYPE/DEL/REN/COPY/TASK/RUN/KILL)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "shell"
+path = "src/lib.rs"

@@ -1,0 +1,16 @@
+[package]
+name = "bios"
+version = "0.1.0"
+edition = "2021"
+description = "BIOS / hardware drivers for the bare-metal 64-bit CP/M OS (cpm64-native): serial, framebuffer console, PS/2 keyboard, ATA PIO disk"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "bios"
+path = "src/lib.rs"
+
+[dependencies]
+uart_16550 = "0.3"
+font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+x86_64 = { version = "0.15", features = ["instructions"] }
+

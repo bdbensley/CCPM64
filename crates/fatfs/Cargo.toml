@@ -1,0 +1,10 @@
+[package]
+name = "fatfs"
+version = "0.1.0"
+edition = "2021"
+description = "FAT16 filesystem for CCPM64 (no_std + alloc, host-testable)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "fatfs"
+path = "src/lib.rs"
