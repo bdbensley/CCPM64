@@ -262,18 +262,44 @@ fn find_program(name: &str) -> Option<String> {
     None
 }
 
+/// Reap dead program slots (frames back to the allocator) and
+/// dead tasks (stacks back to the heap). Caller must hold
+/// SPAWN_LOCK. Slot frames are released before task stacks: the
+/// slot reap keys off `sched::is_dead`, which stays true after a
+/// task is reaped, so either order works — frames first keeps the
+/// "code unmapped before stack freed" story simple.
+fn reap_dead_locked() {
+    {
+        let mut loader = LOADER.lock();
+        let loader = loader.as_mut().expect("loader not initialized");
+        program::reap_dead_slots(loader.mapper, loader.frame_allocator);
+    }
+    sched::reap_dead_tasks();
+}
+
+/// Reap dead programs and tasks. Safe points: after a foreground
+/// program exits, after a kill, and from TASK/MEM. Serialized by
+/// SPAWN_LOCK so it cannot race a concurrent spawn.
+pub fn reap_dead_programs() {
+    let _guard = SPAWN_LOCK.lock();
+    reap_dead_locked();
+}
+
 /// Load a program and spawn it as a task. Returns the task id.
 /// Serialized by SPAWN_LOCK so two concurrent spawns cannot
 /// collide on a slot.
 fn load_and_spawn(name: &str, args: &str) -> Result<u32, ProgramError> {
     let _guard = SPAWN_LOCK.lock();
+    // Return dead programs' frames and dead tasks' stacks before
+    // allocating anything new, so this load reuses them.
+    reap_dead_locked();
     let path = find_program(name).ok_or(ProgramError::NotFound)?;
     let image = fs_lock_for(0, |fs| fs.read_file(&path)).map_err(|_| ProgramError::NotFound)?;
     if image.is_empty() {
         return Err(ProgramError::LoadFailed);
     }
     let slot = program::alloc_slot(name)?;
-    {
+    let loaded = {
         let mut loader = LOADER.lock();
         let loader = loader.as_mut().expect("loader not initialized");
         program::load_into_slot(
@@ -283,19 +309,27 @@ fn load_and_spawn(name: &str, args: &str) -> Result<u32, ProgramError> {
             slot,
             &image,
             args,
-        )?;
-    }
+        )?
+    };
     let entry = program::slot_entry(slot);
-    let id = sched::spawn(
+    let id = match sched::spawn(
         sched::TaskStart::Program {
             trampoline: program::enter_program,
             entry,
             api_entry: api_entry_addr(),
         },
         name,
-    )
-    .map_err(|_| ProgramError::NoTaskSlot)?;
-    program::reserve_slot(slot, name, id);
+    ) {
+        Ok(id) => id,
+        Err(_) => {
+            // Loaded but never ran: give the frames straight back.
+            let mut loader = LOADER.lock();
+            let loader = loader.as_mut().expect("loader not initialized");
+            program::release_loaded_program(loader.mapper, loader.frame_allocator, slot, &loaded);
+            return Err(ProgramError::NoTaskSlot);
+        }
+    };
+    program::reserve_slot(slot, name, id, loaded);
     Ok(id)
 }
 
@@ -438,11 +472,15 @@ impl System for KernelSystem {
         // pushed back unread so the program itself can read them.
         loop {
             if sched::is_dead(id) {
+                // Program exited: return its frames and stack now,
+                // not at the next spawn.
+                reap_dead_programs();
                 return Ok(());
             }
             if let Some(b) = console_try_read() {
                 if b == 0x03 {
                     sched::kill(id);
+                    reap_dead_programs();
                     console_write_str("^C\r\n");
                     return Ok(());
                 }
@@ -457,6 +495,9 @@ impl System for KernelSystem {
     }
 
     fn tasks(&self) -> Vec<ShellTaskInfo> {
+        // TASK is a safe reap point: a background program that
+        // exited on its own gets its frames and stack back here.
+        reap_dead_programs();
         sched::task_list()
             .into_iter()
             .map(|t| ShellTaskInfo {
@@ -474,7 +515,37 @@ impl System for KernelSystem {
     }
 
     fn kill_task(&mut self, id: u32) -> bool {
-        sched::kill(id)
+        let killed = sched::kill(id);
+        if killed {
+            // sched::kill already freed the task's stack; release
+            // its program slot frames too.
+            reap_dead_programs();
+        }
+        killed
+    }
+
+    fn memory_info(&self) -> String {
+        reap_dead_programs();
+        let frames = {
+            let loader = LOADER.lock();
+            loader
+                .as_ref()
+                .map(|l| l.frame_allocator.stats())
+        };
+        let tasks = sched::stats();
+        match frames {
+            Some(f) => alloc::format!(
+                "MEM frames free-list={} allocated={} freed={} reused={} outstanding={} tasks-reaped={} dead-unreaped={}",
+                f.free_list_frames,
+                f.allocated_frames,
+                f.freed_frames,
+                f.reused_frames,
+                f.outstanding_frames(),
+                tasks.total_reaped,
+                tasks.dead_unreaped
+            ),
+            None => String::from("MEM frames n/a"),
+        }
     }
 
     fn exit(&mut self) {

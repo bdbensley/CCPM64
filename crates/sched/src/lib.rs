@@ -131,6 +131,23 @@ pub struct Scheduler {
     next_id: u32,
     /// Global tick count (since the timer started).
     ticks: u64,
+    /// Tasks ever spawned (for the MEM command).
+    total_spawned: u64,
+    /// Dead tasks ever reaped — stack and name dropped, slot freed.
+    total_reaped: u64,
+}
+
+/// Scheduler counters, surfaced by the shell's MEM command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerStats {
+    /// Tasks not Dead (Ready/Running/Blocked).
+    pub live_tasks: usize,
+    /// Dead tasks whose stacks have not been reaped yet. Normally
+    /// 0 outside the brief window between a task exiting and the
+    /// next reap (spawn, kill, idle loop, TASK/MEM).
+    pub dead_unreaped: usize,
+    pub total_spawned: u64,
+    pub total_reaped: u64,
 }
 
 impl Scheduler {
@@ -141,14 +158,39 @@ impl Scheduler {
             idle_idx: 0,
             next_id: 1,
             ticks: 0,
+            total_spawned: 0,
+            total_reaped: 0,
         }
     }
 
-    /// Find a free slot (empty or Dead). Returns its index.
+    /// Find a free slot (empty only). Dead slots are returned to
+    /// empty by [`Scheduler::extract_dead_tasks`] first, so a new
+    /// task never overwrites a dead task's stack under the lock.
     fn free_slot(&mut self) -> Option<usize> {
-        self.tasks
-            .iter()
-            .position(|t| t.is_none() || matches!(t, Some(t) if t.state == TaskState::Dead))
+        self.tasks.iter().position(|t| t.is_none())
+    }
+
+    /// Take every Dead task out of the table, except the currently
+    /// running task (its stack is in use until the switch away
+    /// completes) and the idle task (which must always exist).
+    /// Returns the extracted tasks and how many there were; the
+    /// caller drops them *after* releasing the scheduler lock,
+    /// which frees their 64 KiB stacks and name strings back to
+    /// the heap.
+    fn extract_dead_tasks(&mut self) -> ([Option<Task>; MAX_TASKS], usize) {
+        let mut dead: [Option<Task>; MAX_TASKS] = [None, None, None, None, None, None, None, None];
+        let mut count = 0;
+        for i in 0..MAX_TASKS {
+            if i == self.current || i == self.idle_idx {
+                continue;
+            }
+            if matches!(&self.tasks[i], Some(t) if t.state == TaskState::Dead) {
+                dead[count] = self.tasks[i].take();
+                count += 1;
+            }
+        }
+        self.total_reaped += count as u64;
+        (dead, count)
     }
 }
 
@@ -184,10 +226,59 @@ where
     r
 }
 
+/// Reap dead tasks: remove them from the table and drop them,
+/// freeing their stacks and name strings back to the heap.
+/// Returns how many were reaped.
+///
+/// Task context only — never call from the timer handler: dropping
+/// a task takes the heap allocator lock, and the handler must stay
+/// allocation-free. Safe points are `spawn`, `kill`, the idle
+/// loop, and the shell's TASK/MEM commands (via the kernel). The
+/// currently running task and the idle task are never reaped, so a
+/// task that exits itself is reaped by the next safe point after
+/// the switch away from it.
+pub fn reap_dead_tasks() -> usize {
+    let (dead, count) = without_interrupts(|| {
+        let mut s = SCHED.lock();
+        s.extract_dead_tasks()
+    });
+    // Drop outside the scheduler lock (and with interrupts
+    // restored): freeing 64 KiB stacks takes the heap lock, which
+    // must not be held across the scheduler lock.
+    drop(dead);
+    count
+}
+
+/// Current scheduler counters.
+pub fn stats() -> SchedulerStats {
+    without_interrupts(|| {
+        let s = SCHED.lock();
+        let mut live = 0;
+        let mut dead = 0;
+        for t in s.tasks.iter().flatten() {
+            if t.state == TaskState::Dead {
+                dead += 1;
+            } else {
+                live += 1;
+            }
+        }
+        SchedulerStats {
+            live_tasks: live,
+            dead_unreaped: dead,
+            total_spawned: s.total_spawned,
+            total_reaped: s.total_reaped,
+        }
+    })
+}
+
 /// Create a task. Allocates its 64 KiB stack and fabricates its
 /// initial context (return address = [`task_trampoline`]).
 /// Returns the task id, or [`SpawnError::NoSlot`].
 pub fn spawn(start: TaskStart, name: &str) -> Result<u32, SpawnError> {
+    // Free dead tasks' stacks before allocating a new one, so a
+    // spawn after several exits reuses heap memory instead of
+    // growing into fresh heap.
+    reap_dead_tasks();
     // Allocate the stack first (outside the scheduler lock).
     let mut stack = alloc::vec![0u8; TASK_STACK_SIZE];
     let stack_top = stack.as_ptr() as u64 + TASK_STACK_SIZE as u64;
@@ -207,6 +298,7 @@ pub fn spawn(start: TaskStart, name: &str) -> Result<u32, SpawnError> {
         let slot = s.free_slot().ok_or(SpawnError::NoSlot)?;
         let id = s.next_id;
         s.next_id += 1;
+        s.total_spawned += 1;
         s.tasks[slot] = Some(Task {
             id,
             name: name.to_string(),
@@ -221,17 +313,20 @@ pub fn spawn(start: TaskStart, name: &str) -> Result<u32, SpawnError> {
     })
 }
 
-/// Mark task `id` as Dead. Returns false if there is no such task,
-/// it is already dead, or it is the currently running task (a task
-/// cannot kill itself this way — use [`exit_current_task`]).
+/// Mark task `id` as Dead and reap it (freeing its stack).
+/// Returns false if there is no such task, it is already dead, it
+/// is the currently running task (a task cannot kill itself this
+/// way — use [`exit_current_task`]), or it is the idle task
+/// (which must always exist for the scheduler to fall back to).
 pub fn kill(id: u32) -> bool {
-    without_interrupts(|| {
+    let marked = without_interrupts(|| {
         let mut s = SCHED.lock();
         let cur = s.current;
+        let idle = s.idle_idx;
         for (i, t) in s.tasks.iter_mut().enumerate() {
             if let Some(t) = t {
                 if t.id == id {
-                    if i == cur || t.state == TaskState::Dead {
+                    if i == cur || i == idle || t.state == TaskState::Dead {
                         return false;
                     }
                     t.state = TaskState::Dead;
@@ -240,7 +335,13 @@ pub fn kill(id: u32) -> bool {
             }
         }
         false
-    })
+    });
+    if marked {
+        // The killed task is not running (single CPU, and it is
+        // not the current task), so its stack can be freed now.
+        reap_dead_tasks();
+    }
+    marked
 }
 
 /// Snapshot of all live tasks (for the TASK command).
@@ -325,9 +426,10 @@ pub fn yield_now() {
 }
 
 /// Exit the current task. Marks it Dead and switches away; never
-/// returns. (The task's stack is leaked, like program frames in
-/// cpm64-native — with 128 MiB of RAM and 64 KiB stacks this is not
-/// a practical limit for v1.)
+/// returns. The stack cannot be freed here (this code is running
+/// on it); it is reaped by the next task-context safe point —
+/// `spawn`, `kill`, the idle loop, or the shell's TASK/MEM — once
+/// another task is running. See [`reap_dead_tasks`].
 pub fn exit_current_task() -> ! {
     interrupts::disable();
     {
@@ -352,6 +454,12 @@ pub fn exit_current_task() -> ! {
 /// return `()` — the loop never exits — so it fits `TaskStart::Fn`.)
 fn idle_task() {
     loop {
+        // Reap any task that exited itself (its stack could not be
+        // freed on its own exit path). The idle task is a safe
+        // reaper: it is never the dead task, and reaping here means
+        // stacks come back within a tick of an exit even if nobody
+        // spawns or kills anything afterwards.
+        reap_dead_tasks();
         // `hlt` with interrupts enabled: the PIT wakes us every tick.
         // (enable_and_hlt would also work; plain hlt is enough here
         // because IF is set when a task runs.)
@@ -745,5 +853,68 @@ mod tests {
     #[test]
     fn tick_hz_is_100() {
         assert_eq!(TICK_HZ, 100);
+    }
+
+    fn dummy_fn() {}
+
+    fn dummy_task(id: u32, state: TaskState) -> Task {
+        Task {
+            id,
+            name: alloc::format!("T{id}"),
+            state,
+            ticks: 0,
+            wake_tick: 0,
+            stack: alloc::vec![0u8; 64],
+            ctx_rsp: 0,
+            start: TaskStart::Fn(dummy_fn),
+        }
+    }
+
+    #[test]
+    fn extract_dead_tasks_reaps_only_unprotected_dead() {
+        let mut s = Scheduler::new();
+        s.idle_idx = 0;
+        s.current = 1;
+        s.tasks[0] = Some(dummy_task(1, TaskState::Dead)); // idle: protected
+        s.tasks[1] = Some(dummy_task(2, TaskState::Dead)); // current: protected
+        s.tasks[2] = Some(dummy_task(3, TaskState::Dead)); // reapable
+        s.tasks[3] = Some(dummy_task(4, TaskState::Ready)); // alive
+        s.tasks[4] = Some(dummy_task(5, TaskState::Dead)); // reapable
+        let (dead, count) = s.extract_dead_tasks();
+        assert_eq!(count, 2);
+        assert_eq!(s.total_reaped, 2);
+        assert!(s.tasks[0].is_some(), "idle task must never be reaped");
+        assert!(s.tasks[1].is_some(), "current task must not be reaped");
+        assert!(s.tasks[2].is_none());
+        assert!(s.tasks[3].is_some());
+        assert!(s.tasks[4].is_none());
+        // Extracted tasks carry their stacks out for dropping.
+        let ids: alloc::vec::Vec<u32> = dead.iter().flatten().map(|t| t.id).collect();
+        assert_eq!(ids, alloc::vec![3, 5]);
+        drop(dead);
+        // A second extraction finds nothing new.
+        let (_dead2, count2) = s.extract_dead_tasks();
+        assert_eq!(count2, 0);
+        assert_eq!(s.total_reaped, 2);
+    }
+
+    #[test]
+    fn free_slot_uses_empty_slots_only() {
+        let mut s = Scheduler::new();
+        s.tasks[0] = Some(dummy_task(1, TaskState::Dead));
+        s.tasks[1] = Some(dummy_task(2, TaskState::Ready));
+        // A Dead slot is not handed out until reaped.
+        assert_eq!(s.free_slot(), Some(2));
+        s.tasks[2] = Some(dummy_task(3, TaskState::Dead));
+        for i in 3..MAX_TASKS {
+            s.tasks[i] = Some(dummy_task(10 + i as u32, TaskState::Ready));
+        }
+        assert_eq!(s.free_slot(), None);
+        // After reaping, the dead slots become available.
+        s.current = 1;
+        s.idle_idx = 1;
+        let (_dead, count) = s.extract_dead_tasks();
+        assert_eq!(count, 2);
+        assert_eq!(s.free_slot(), Some(0));
     }
 }

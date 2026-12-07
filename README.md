@@ -26,7 +26,7 @@ and driver patterns, but with two things cpm64-native did not have —
   kernel finds the filesystem on the stick at runtime through the
   USB driver, so writes persist across reboots.
 - **Shell:** `DIR [path]`, `CD`, `MD`, `RD`, `TYPE`, `DEL`, `REN`,
-  `COPY`, `CLS`, `TASK`, `RUN`, `KILL`, `HELP`, `VER`, `BYE`/`EXIT`.
+  `COPY`, `CLS`, `TASK`, `MEM`, `RUN`, `KILL`, `HELP`, `VER`, `BYE`/`EXIT`.
   Paths accept drive prefixes (`C:`, `UA:`, `UB:`); each drive
   remembers its own current directory, like DOS.
 - **Kernel API for programs:** open/read/write/close with paths,
@@ -37,8 +37,10 @@ and driver patterns, but with two things cpm64-native did not have —
 
 ```
 crates/
-  kernel/       The kernel: boot, disk selection, shell System impl,
-                kernel API entry, program loading (slots)
+  kernel/       The kernel: boot, memory (frame allocator with
+                free list + heap), disk selection, shell System
+                impl, kernel API entry, program loading (slots
+                with frame reclamation)
   bios/         Hardware drivers: serial COM1, framebuffer, PS/2
                 keyboard, ATA PIO disk, 8259 PIC, 8253 PIT
   usb/          UHCI (USB 1.1) host controller, USB enumeration,
@@ -155,6 +157,45 @@ FAT16 BPB (media 0xF8, volume label `CCPM64 `).
   types. A foreground program runs as a task the shell waits on;
   Ctrl-C kills it (other keys are pushed back unread so the
   program itself can read them).
+- **Dead tasks are reaped, not leaked.** A task that exits marks
+  itself Dead and switches away; its stack cannot be freed on its
+  own exit path (it is running on it), so the next task-context
+  safe point — `spawn`, `kill`, the idle loop, or the shell's
+  TASK/MEM commands — extracts dead tasks from the table and drops
+  them, returning their 64 KiB stacks and name strings to the
+  heap. The timer handler never reaps (it must stay
+  allocation-free). The current task and the idle task are never
+  reaped, and `kill` refuses the idle task.
+
+### Memory reclamation
+
+Program pages and task stacks are returned and reused across
+load/exit cycles:
+
+- The frame allocator (`crates/kernel/src/memory.rs`) keeps a
+  free list of returned single frames. `allocate_frame` serves
+  the free list first, so a program page freed at exit is the
+  next load's page. `deallocate_frame` rejects frames outside
+  the managed regions and double frees. Contiguous allocations
+  (heap, USB DMA pool) are boot-time only and still come from the
+  bump cursor.
+- Each program slot tracks the frames backing its pages
+  (`LoadedProgram` in `crates/kernel/src/program.rs`). When the
+  slot's task dies, the slot reaper unmaps those pages and
+  returns exactly the frames the mapper unmaps. A load that
+  fails partway (out of frames, map error, spawn failure) frees
+  everything it mapped before returning.
+- Reaping runs at safe points under the spawn lock: before a
+  spawn allocates anything, after a foreground program exits,
+  after a kill, and from TASK/MEM. Page-table frames for the
+  slot regions persist across loads (bounded: the four slots
+  share two 2 MiB regions), so after warmup the outstanding
+  frame count stays flat across cycles.
+- The shell's `MEM` command prints the counters (free-list,
+  allocated, freed, reused, outstanding frames; tasks reaped;
+  dead-unreaped), and the QEMU test asserts them across 12
+  FILEDEMO load/exit cycles: freed and reused rise, outstanding
+  stays flat, no dead task is left unreaped.
 
 ### Lock discipline (kernel globals)
 
@@ -301,14 +342,16 @@ cpm64-native.
 ## Verification
 
 - **Host tests** (`cargo test -Z bindeps -p bios -p fatfs -p sched
-  -p shell -p usb`): 134 tests, all passing — bios 22 (serial/keyboard/ATA
+  -p shell -p usb`): 137 tests, all passing — bios 22 (serial/keyboard/ATA
   drivers), fatfs 18 (format/mount, nested dirs, subdir file
   roundtrip, streaming I/O, delete/rename/rmdir, invalid names,
   free-space accounting, multi-cluster files, overwrite truncation,
   and the sector-cache test: a root listing reads each sector
   once, and a write stays visible),
-  sched 4 (round-robin, sleep, kill, task list), shell 53 (every
-  command, path resolution, program lookup, task listing, plus 10
+  sched 6 (round-robin selection, dead-task extraction reaping
+  only unprotected dead tasks, free slots coming from empty slots
+  only), shell 54 (every
+  command including MEM, path resolution, program lookup, task listing, plus 10
   drive tests: `C:`/`UA:`/`UB:` prefixes, cross-drive COPY, drive
   switching, invalid drive), usb 37 (PCI discovery, UHCI TD/QH
   layout and toggles, descriptor parsing and interface selection,
@@ -333,7 +376,12 @@ cpm64-native.
   `UA:\>`, and a second boot of the same USB image still lists
   `HELLO.TXT` (persistence across reboot). Both sessions run
   against scratch copies, so the pristine images are never
-  mutated.
+  mutated. The default session also runs a reclamation stress:
+  a baseline `MEM`, 12 further FILEDEMO load/exit cycles, then
+  `MEM` again — asserting freed and reused frames rose,
+  outstanding frames stayed flat, 12 tasks were reaped with none
+  left unreaped, and after `KILL` the killed task's frames are
+  back on the free list.
 - **`./test-install.sh`** verifies `disk/install.img`: GPT
   validity (primary + backup header and entry CRCs, FAT16 BPB at
   LBA 262144), then two QEMU boots — install.img as the single
@@ -378,11 +426,16 @@ cpm64-native.
   add its name to that table. Programs are limited to 64 KiB, 4
   concurrent programs max, 8 tasks max, 16 open files kernel-wide
   (handles are global, not per-task).
-- **Leaked resources.** Task stacks, program frames, and slot
-  mappings are leaked when a task exits (the bump frame allocator
-  has no free); slot *mappings* are removed on reuse, but the
-  frames are never returned. Long-running use will slowly exhaust
-  memory.
+- **Reclamation bounds.** Task stacks and program frames are
+  reaped and reused (see Memory reclamation above), so repeated
+  load/exit cycles do not consume fresh memory. What remains
+  permanent by design: the heap and USB DMA pool frames, and the
+  page-table frames for the program-slot regions (bounded, shared
+  across loads). A dead task's stack is freed at the next reap
+  safe point (spawn, kill, idle loop, TASK/MEM) rather than on its
+  own exit path, and a background program's code frames are freed
+  at the next spawn/TASK/MEM after it exits — bounded by the 8
+  task slots and 4 program slots, never unbounded.
 - **No clock, no IDT for keyboard.** The timer is the only
   interrupt; the keyboard is polled. There is no real-time clock,
   no date/time, and no interrupt-driven input.

@@ -17,13 +17,19 @@ Modes (--mode):
 
 The default session:
   VER, DIR, MD DEMO, DIR, FILEDEMO, DIR DEMO, TYPE DEMO/NOTES.TXT,
-  RUN TICK, TASK, KILL <id>, BYE
+  MEM, FILEDEMO x12 (reclamation stress), MEM, RUN TICK, TASK,
+  KILL <id>, MEM, BYE
 and asserts:
   * boot OK (banner + C:\\> prompt) and the ATA FAT16 disk message,
   * a directory created (DEMO shows as <DIR>),
   * a file written and read back inside that subdirectory
     (FILEDEMO's /DEMO/NOTES.TXT, listed by DIR DEMO and printed by
     TYPE),
+  * reclamation: across 12 further FILEDEMO load/exit cycles the
+    MEM counters show freed and reused frames rising while
+    outstanding frames stay flat (program pages and task stacks
+    are returned and reused, not leaked), with no dead task left
+    unreaped,
   * two tasks demonstrably ran concurrently: TICK prints "TICK n"
     lines while the shell stays responsive at its prompt, and after
     KILL no further TICK lines appear,
@@ -71,6 +77,7 @@ EXPECTED = [
     ("run tick started", "Started TICK as task "),
     ("task lists tick", "TICK"),
     ("kill stopped", "Task "),
+    ("mem stats", "MEM frames"),
 ]
 
 FORBIDDEN = [
@@ -79,6 +86,10 @@ FORBIDDEN = [
 ]
 
 TICK_RE = re.compile(r"TICK (\d+)")
+MEM_RE = re.compile(
+    r"MEM frames free-list=(\d+) allocated=(\d+) freed=(\d+) reused=(\d+) "
+    r"outstanding=(\d+) tasks-reaped=(\d+) dead-unreaped=(\d+)"
+)
 
 USB_QEMU_ARGS = [
     "-usb",
@@ -239,6 +250,34 @@ def run_default(extra_args):
     def tick_count():
         return len(TICK_RE.findall(sess.text()))
 
+    def mem_stats():
+        matches = MEM_RE.findall(sess.text())
+        if not matches:
+            return None
+        keys = ("free_list", "allocated", "freed", "reused",
+                "outstanding", "tasks_reaped", "dead_unreaped")
+        return dict(zip(keys, (int(v) for v in matches[-1])))
+
+    def wait_for_mem(count, timeout=15):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if len(MEM_RE.findall(sess.text())) >= count:
+                return True
+            if sess.proc.poll() is not None:
+                return False
+            time.sleep(0.1)
+        return False
+
+    def wait_for_count(needle, count, timeout=20):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if sess.text().count(needle) >= count:
+                return True
+            if sess.proc.poll() is not None:
+                return False
+            time.sleep(0.1)
+        return False
+
     if not sess.wait_for(PROMPT, timeout=60):
         print("FAIL: timed out waiting for the C:\\> prompt")
         print("---- serial output so far ----")
@@ -253,15 +292,71 @@ def run_default(extra_args):
         sess.send(line)
         time.sleep(0.5)
 
+    # ---- Reclamation stress: repeated FILEDEMO load/exit cycles ----
+    # Baseline after the first FILEDEMO (page tables for the slot
+    # exist by now, so outstanding frames should stay flat).
+    sess.send("MEM")
+    if not wait_for_mem(1):
+        print("FAIL: baseline MEM stats missing")
+        failures.append("baseline MEM missing")
+        base_mem = None
+    else:
+        base_mem = mem_stats()
+        print(f"MEM baseline: {base_mem}")
+    stress_cycles = 12
+    done_before = sess.text().count("FILEDEMO: done")
+    for i in range(stress_cycles):
+        sess.send("FILEDEMO")
+        # Generous timeout: the shared-CPU host can stall QEMU's
+        # vCPU for many seconds; a cycle itself takes under a
+        # second of guest time.
+        if not wait_for_count("FILEDEMO: done", done_before + i + 1, timeout=60):
+            print(f"FAIL: FILEDEMO stress cycle {i + 1} did not finish")
+            failures.append("FILEDEMO stress cycle failed")
+            break
+    sess.send("MEM")
+    if base_mem is not None:
+        if not wait_for_mem(2):
+            print("FAIL: post-stress MEM stats missing")
+            failures.append("post-stress MEM missing")
+        else:
+            after_mem = mem_stats()
+            print(f"MEM after stress: {after_mem}")
+            if after_mem["outstanding"] == base_mem["outstanding"]:
+                print("OK: outstanding frames flat across load/exit cycles")
+            else:
+                print(f"FAIL: outstanding frames grew {base_mem['outstanding']} -> "
+                      f"{after_mem['outstanding']} (program frames leaking)")
+                failures.append("outstanding frames grew")
+            freed_delta = after_mem["freed"] - base_mem["freed"]
+            reused_delta = after_mem["reused"] - base_mem["reused"]
+            reaped_delta = after_mem["tasks_reaped"] - base_mem["tasks_reaped"]
+            if freed_delta >= stress_cycles and reused_delta >= stress_cycles:
+                print(f"OK: frames freed (+{freed_delta}) and reused (+{reused_delta})")
+            else:
+                print(f"FAIL: freed +{freed_delta}, reused +{reused_delta} "
+                      f"(expected >= {stress_cycles} each)")
+                failures.append("frames not freed/reused")
+            if reaped_delta >= stress_cycles and after_mem["dead_unreaped"] == 0:
+                print(f"OK: {reaped_delta} tasks reaped, none left unreaped")
+            else:
+                print(f"FAIL: tasks reaped +{reaped_delta}, "
+                      f"dead-unreaped={after_mem['dead_unreaped']}")
+                failures.append("tasks not reaped")
+
     # ---- Concurrency: RUN TICK in the background ----
     sess.send("RUN TICK")
     # The shell must come back to its prompt while TICK runs.
-    if not sess.wait_for(PROMPT, timeout=10):
-        print("FAIL: shell did not return to its prompt after RUN TICK")
-        failures.append("shell unresponsive after RUN TICK")
-    # TICK prints once a second; give it time to print several lines
-    # while the shell sits idle at the prompt.
-    time.sleep(3.5)
+    if not wait_for_count("Started TICK as task", 1, timeout=60):
+        print("FAIL: RUN TICK did not start")
+        failures.append("RUN TICK did not start")
+    # TICK prints once a second of guest time; wait for several
+    # lines while the shell sits idle at the prompt (host stalls
+    # can stretch guest seconds, so wait on the lines, not the
+    # wall clock).
+    deadline = time.time() + 60
+    while time.time() < deadline and tick_count() < 3:
+        time.sleep(0.2)
     n_ticks = tick_count()
     print(f"TICK lines seen while shell idle: {n_ticks}")
     if n_ticks >= 3:
@@ -283,7 +378,7 @@ def run_default(extra_args):
 
     if tick_id is not None:
         sess.send(f"KILL {tick_id}")
-        if not sess.wait_for(f"Task {tick_id} stopped", timeout=10):
+        if not sess.wait_for(f"Task {tick_id} stopped", timeout=30):
             print(f"FAIL: KILL {tick_id} did not report the task stopped")
             failures.append("KILL did not stop TICK")
         # Count TICK lines only after the kill took effect, then wait:
@@ -297,12 +392,26 @@ def run_default(extra_args):
         else:
             print(f"FAIL: {n_after - n_before} more TICK line(s) after KILL")
             failures.append("TICK kept running after KILL")
+        # KILL must also reclaim: TICK's stack and slot frames back.
+        sess.send("MEM")
+        if not wait_for_mem(3):
+            print("FAIL: post-KILL MEM stats missing")
+            failures.append("post-KILL MEM missing")
+        else:
+            kill_mem = mem_stats()
+            print(f"MEM after KILL: {kill_mem}")
+            if kill_mem["dead_unreaped"] == 0 and kill_mem["free_list"] >= 1:
+                print("OK: killed task reaped, its frames back on the free list")
+            else:
+                print(f"FAIL: dead-unreaped={kill_mem['dead_unreaped']}, "
+                      f"free-list={kill_mem['free_list']}")
+                failures.append("killed task not reclaimed")
 
     # ---- Clean shutdown ----
     sess.send("BYE")
     sess.finish_bye(failures)
     sess.check(EXPECTED, failures)
-    sess.check_prompts(10, 0, failures)
+    sess.check_prompts(25, 0, failures)
 
     if failures:
         print(f"RESULT: default FAIL ({len(failures)} failure(s))")

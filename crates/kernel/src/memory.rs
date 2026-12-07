@@ -1,11 +1,19 @@
-//! Physical memory management: a bump frame allocator over the
+//! Physical memory management: a frame allocator over the
 //! bootloader's usable regions, and the kernel heap.
 //!
 //! The frame allocator only hands out frames at or above 16 MiB.
 //! The bootloader, the kernel image, and legacy low-memory areas all
 //! live below 16 MiB, so skipping that range keeps the allocator from
 //! ever handing out a frame the bootloader or kernel is using.
+//!
+//! Single frames are recycled through a free list: program pages
+//! unmapped at task exit are returned with
+//! [`BootFrameAllocator::deallocate_frame`] and handed out again by
+//! the next load, so repeated RUN/exit cycles do not consume fresh
+//! physical memory. Contiguous allocations (the heap, the USB DMA
+//! pool) are boot-time only and still come from the bump cursor.
 
+use alloc::vec::Vec;
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 use linked_list_allocator::LockedHeap;
 use x86_64::{
@@ -19,12 +27,44 @@ static ALLOCATOR: LockedHeap = LockedHeap::empty();
 /// Frames below this address are never handed out.
 pub const MIN_FRAME_ADDR: u64 = 16 * 1024 * 1024;
 
-/// Bump frame allocator over the usable memory regions.
+/// Frame allocator counters, surfaced by the shell's MEM command so
+/// reclamation is observable (and testable) at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameStats {
+    /// Frames currently sitting in the free list.
+    pub free_list_frames: usize,
+    /// Frames ever handed out (single + contiguous).
+    pub allocated_frames: u64,
+    /// Frames ever returned via `deallocate_frame`.
+    pub freed_frames: u64,
+    /// Single-frame allocations served from the free list.
+    pub reused_frames: u64,
+}
+
+impl FrameStats {
+    /// Frames handed out and not yet returned. After warmup this
+    /// stays flat across program load/exit cycles: the heap, the USB
+    /// pool, and page-table frames are permanent, program pages are
+    /// freed and reused.
+    pub fn outstanding_frames(&self) -> u64 {
+        self.allocated_frames.saturating_sub(self.freed_frames)
+    }
+}
+
+/// Frame allocator over the usable memory regions: a bump cursor
+/// for fresh frames plus a free list of returned single frames.
 pub struct BootFrameAllocator {
     regions: [(u64, u64); 32],
     region_count: usize,
     current: usize,
     next: u64,
+    /// Returned single frames available for reuse (physical
+    /// addresses). Only pushed to after the heap exists (program
+    /// unload), so the Vec never allocates before `init_heap`.
+    free_list: Vec<u64>,
+    allocated_frames: u64,
+    freed_frames: u64,
+    reused_frames: u64,
 }
 
 impl BootFrameAllocator {
@@ -52,11 +92,55 @@ impl BootFrameAllocator {
             region_count: count,
             current: 0,
             next,
+            free_list: Vec::new(),
+            allocated_frames: 0,
+            freed_frames: 0,
+            reused_frames: 0,
+        }
+    }
+
+    /// True if `addr` is a page-aligned frame inside a usable
+    /// region this allocator manages.
+    fn region_contains(&self, addr: u64) -> bool {
+        if addr % 4096 != 0 {
+            return false;
+        }
+        self.regions[..self.region_count]
+            .iter()
+            .any(|&(start, end)| addr >= start && addr + 4096 <= end)
+    }
+
+    /// Return a single frame to the free list. Returns false (and
+    /// changes nothing) for a frame outside the managed regions or
+    /// one already in the free list, so a double free cannot put
+    /// the same frame into circulation twice. The caller must have
+    /// unmapped the frame first; this allocator does not track
+    /// mappings.
+    pub fn deallocate_frame(&mut self, frame: PhysFrame) -> bool {
+        let addr = frame.start_address().as_u64();
+        if !self.region_contains(addr) || self.free_list.contains(&addr) {
+            return false;
+        }
+        self.free_list.push(addr);
+        self.freed_frames += 1;
+        true
+    }
+
+    /// Current allocator counters.
+    pub fn stats(&self) -> FrameStats {
+        FrameStats {
+            free_list_frames: self.free_list.len(),
+            allocated_frames: self.allocated_frames,
+            freed_frames: self.freed_frames,
+            reused_frames: self.reused_frames,
         }
     }
 
     /// Allocate `count` physically contiguous frames. Returns the
-    /// physical address of the first frame, or None.
+    /// physical address of the first frame, or None. Boot-time
+    /// only (heap, USB pool): served from the bump cursor, never
+    /// from the free list, whose frames are not guaranteed
+    /// contiguous.
     pub fn allocate_contiguous(&mut self, count: usize) -> Option<PhysAddr> {
         let bytes = (count as u64) * 4096;
         for i in self.current..self.region_count {
@@ -67,6 +151,7 @@ impl BootFrameAllocator {
             if end >= from && end - from >= bytes {
                 self.current = i;
                 self.next = from + bytes;
+                self.allocated_frames += count as u64;
                 return Some(PhysAddr::new(from));
             }
         }
@@ -76,6 +161,14 @@ impl BootFrameAllocator {
 
 unsafe impl FrameAllocator<Size4KiB> for BootFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
+        // Recycled frames first: a program page freed at exit is
+        // the next load's page, so load/exit cycles stop consuming
+        // fresh physical memory after the first cycle.
+        if let Some(addr) = self.free_list.pop() {
+            self.allocated_frames += 1;
+            self.reused_frames += 1;
+            return Some(PhysFrame::containing_address(PhysAddr::new(addr)));
+        }
         loop {
             if self.current >= self.region_count {
                 return None;
@@ -85,6 +178,7 @@ unsafe impl FrameAllocator<Size4KiB> for BootFrameAllocator {
             let from = self.next.div_ceil(4096) * 4096;
             if from + 4096 <= end {
                 self.next = from + 4096;
+                self.allocated_frames += 1;
                 return Some(PhysFrame::containing_address(PhysAddr::new(from)));
             }
             // Region exhausted: move to the next one.

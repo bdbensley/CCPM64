@@ -81,6 +81,12 @@ pub trait System {
     fn spawn_program(&mut self, name: &str, args: &str) -> Result<u32, ProgramError>; // background, returns task id
     fn tasks(&self) -> Vec<TaskInfo>;
     fn kill_task(&mut self, id: u32) -> bool;
+    /// One-line memory/reclamation report for the MEM command.
+    /// Defaults to n/a so test doubles keep working; the kernel
+    /// overrides it with frame-allocator and scheduler counters.
+    fn memory_info(&self) -> String {
+        String::from("MEM frames n/a")
+    }
     fn exit(&mut self);
 }
 
@@ -283,6 +289,7 @@ impl<S: System> Shell<S> {
                 self.sys.clear_screen();
             }
             "TASK" => self.cmd_task(),
+            "MEM" => self.cmd_mem(),
             "RUN" => self.cmd_run(rest),
             "KILL" => self.cmd_kill(rest),
             "HELP" => self.cmd_help(),
@@ -496,6 +503,11 @@ impl<S: System> Shell<S> {
         }
     }
 
+    fn cmd_mem(&mut self) {
+        let info = self.sys.memory_info();
+        self.println(&info);
+    }
+
     fn cmd_run(&mut self, arg: &str) {
         if arg.is_empty() {
             self.println("Bad command or file name");
@@ -540,6 +552,7 @@ impl<S: System> Shell<S> {
         self.println("COPY src dst   - Copy a file");
         self.println("CLS            - Clear the screen");
         self.println("TASK           - List running tasks");
+        self.println("MEM            - Show memory and reclamation counters");
         self.println("RUN prog args  - Run a program in the background");
         self.println("KILL id        - Stop a background task");
         self.println("HELP           - Show this help");
@@ -1453,6 +1466,14 @@ mod tests {
     }
 
     #[test]
+    fn mem_prints_memory_info() {
+        let (mut sh, fake) = shell();
+        sh.execute("MEM");
+        let out = fake.output();
+        assert!(out.contains("MEM frames"), "MEM output wrong: {out}");
+    }
+
+    #[test]
     fn run_spawns_and_prints_task_id() {
         let (mut sh, fake) = shell();
         sh.execute("RUN HELLO.BIN arg1");
@@ -1513,7 +1534,7 @@ mod tests {
         sh.execute("HELP");
         let out = fake.output();
         for cmd in [
-            "DIR", "CD", "MD", "RD", "TYPE", "DEL", "REN", "COPY", "CLS", "TASK", "RUN",
+            "DIR", "CD", "MD", "RD", "TYPE", "DEL", "REN", "COPY", "CLS", "TASK", "MEM", "RUN",
             "KILL", "HELP", "VER", "BYE", "EXIT",
         ] {
             assert!(out.contains(cmd), "HELP missing {cmd}: {out}");
